@@ -142,22 +142,6 @@ static const char* const kAllowlistedPackages[] = {
     nullptr
 };
 
-#define DM_MAJOR 253u
-
-struct PartitionDevEntry {
-    const char* path;
-    unsigned int dm_minor;
-};
-
-static const PartitionDevEntry kPartitionDmMap[] = {
-    { "/system",     0 },
-    { "/vendor",     1 },
-    { "/product",    2 },
-    { "/system_ext", 3 },
-    { "/odm",        4 },
-    { nullptr,       0 },
-};
-
 static _Atomic(uint64_t) g_substituted_fd_bits[HIDE_TRACKED_FD_WORD_COUNT];
 
 static bool is_trackable_fd(int fd) {
@@ -865,10 +849,66 @@ static bool write_line_raw(int fd, char* line, size_t len, void*) {
     return raw_write_all(fd, line, len);
 }
 
+static bool is_ro_system_mount_line(const char* line) {
+    static const char* const kRoSystemMounts[] = {
+        " / / ", " / ext4", " / erofs", " / f2fs",
+        " /system ", " /vendor ", " /product ", " /system_ext ", " /odm ",
+        nullptr,
+    };
+    for (const char* const* m = kRoSystemMounts; *m; ++m) {
+        if (strstr(line, *m) != nullptr) return true;
+    }
+    return false;
+}
+
+static bool sanitize_ro_mount_line(char* line) {
+    if (!is_ro_system_mount_line(line)) return false;
+    bool changed = false;
+    static const char* const kRwTokens[] = { ",rw,", " rw,", ",rw ", nullptr };
+    for (const char* const* pat = kRwTokens; *pat; ++pat) {
+        char* p = line;
+        while ((p = strstr(p, *pat)) != nullptr) {
+            p[1] = 'r';
+            p[2] = 'o';
+            changed = true;
+            p += 3;
+        }
+    }
+    return changed;
+}
+
+static bool write_spoofed_mount_line(int mem_fd, char* line, size_t line_len, void*) {
+    return raw_write_all(mem_fd, line, line_len);
+}
+
 static int filter_file_with(const char* path, LinePredicate drop, LineWriter writer, void* ctx) {
     size_t file_size = 0;
     char* content = read_file_raw(path, &file_size);
     if (!content) return -1;
+
+    const bool sanitize_mounts = (writer == write_spoofed_mount_line);
+    bool modified = false;
+    char* pos = content;
+    char* end = content + file_size;
+    while (pos < end) {
+        char* eol = static_cast<char*>(memchr(pos, '\n', end - pos));
+        size_t line_len = eol ? static_cast<size_t>(eol - pos + 1)
+                              : static_cast<size_t>(end - pos);
+        char saved = pos[line_len];
+        pos[line_len] = '\0';
+        if (drop && drop(pos, ctx)) {
+            modified = true;
+        } else if (sanitize_mounts && sanitize_ro_mount_line(pos)) {
+            modified = true;
+        }
+        pos[line_len] = saved;
+        pos += line_len;
+    }
+
+    if (!modified) {
+        free(content);
+        return -1;
+    }
 
     int mem_fd = create_encoded_memfd(path);
     if (mem_fd < 0) {
@@ -877,8 +917,7 @@ static int filter_file_with(const char* path, LinePredicate drop, LineWriter wri
     }
 
     bool ok = true;
-    char* pos = content;
-    char* end = content + file_size;
+    pos = content;
     while (pos < end) {
         char* eol = static_cast<char*>(memchr(pos, '\n', end - pos));
         size_t line_len = eol ? static_cast<size_t>(eol - pos + 1)
@@ -903,77 +942,37 @@ static int filter_file_with(const char* path, LinePredicate drop, LineWriter wri
     return -1;
 }
 
-static void replace_all_cmdline(char* content, size_t len, const char* needle, size_t needle_len,
+static bool replace_all_cmdline(char* content, size_t len, const char* needle, size_t needle_len,
                                 const char* replacement, size_t replacement_len) {
-    if (needle_len == 0 || needle_len != replacement_len) return;
+    if (needle_len == 0 || needle_len != replacement_len) return false;
 
+    bool changed = false;
     char* end = content + strnlen(content, len);
     for (char* p = content; p < end;) {
         char* hit = strstr(p, needle);
         if (!hit || hit >= end) break;
         memcpy(hit, replacement, needle_len);
+        changed = true;
         p = hit + needle_len;
     }
+    return changed;
 }
 
 #define REPLACE_CMDLINE_LITERAL(content, len, needle, replacement) \
-    do { \
+    ([&]() { \
         static_assert(sizeof(needle) == sizeof(replacement), \
                       "cmdline replacement must preserve byte length"); \
-        replace_all_cmdline(content, len, needle, sizeof(needle) - 1, replacement, \
-                            sizeof(replacement) - 1); \
-    } while (false)
+        return replace_all_cmdline(content, len, needle, sizeof(needle) - 1, replacement, \
+                                   sizeof(replacement) - 1); \
+    }())
 
-static bool filter_cmdline(int mem_fd, char* content, size_t len) {
-    REPLACE_CMDLINE_LITERAL(content, len, "androidboot.verifiedbootstate=orange", "androidboot.verifiedbootstate=green ");
-    REPLACE_CMDLINE_LITERAL(content, len, "androidboot.verifiedbootstate=yellow", "androidboot.verifiedbootstate=green ");
-    REPLACE_CMDLINE_LITERAL(content, len, "androidboot.flash.locked=0", "androidboot.flash.locked=1");
-    REPLACE_CMDLINE_LITERAL(content, len, "androidboot.vbmeta.device_state=unlocked", "androidboot.vbmeta.device_state=locked  ");
-    return raw_write_all(mem_fd, content, strnlen(content, len));
-}
-
-struct MountDm { const char* mnt; const char* dev; };
-static const MountDm kMountDm[] = {
-    { " /system ",     "/dev/block/dm-0" },
-    { " /vendor ",     "/dev/block/dm-1" },
-    { " /product ",    "/dev/block/dm-2" },
-    { " /system_ext ", "/dev/block/dm-3" },
-    { " /odm ",        "/dev/block/dm-4" },
-    { nullptr,         nullptr },
-};
-
-static bool write_spoofed_mount_line(int mem_fd, char* line, size_t line_len, void*) {
-    char* rw_delim = strstr(line, ",rw,");
-    if (rw_delim) { rw_delim[1] = 'r'; rw_delim[2] = 'o'; }
-    rw_delim = strstr(line, " rw,");
-    if (rw_delim) { rw_delim[1] = 'r'; rw_delim[2] = 'o'; }
-    rw_delim = strstr(line, ",rw ");
-    if (rw_delim) { rw_delim[1] = 'r'; rw_delim[2] = 'o'; }
-
-    if (!strstr(line, "/dev/block/loop")) {
-        const char* replacement = nullptr;
-        for (const MountDm* m = kMountDm; m->mnt; ++m) {
-            if (strstr(line, m->mnt)) { replacement = m->dev; break; }
-        }
-        if (!replacement &&
-            (strstr(line, " / / ") || strstr(line, " / ext4") ||
-             strstr(line, " / erofs") || strstr(line, " / f2fs")))
-            replacement = "/dev/block/dm-0";
-
-        if (replacement) {
-            char* dev_start = strstr(line, "/dev/block/");
-            if (!dev_start) dev_start = strstr(line, "/dev/root");
-
-            if (dev_start) {
-                char* dev_end = strchr(dev_start, ' ');
-                if (!dev_end) dev_end = dev_start + strlen(dev_start);
-                return raw_write_all(mem_fd, line, dev_start - line) &&
-                       raw_write_all(mem_fd, replacement, strlen(replacement)) &&
-                       raw_write_all(mem_fd, dev_end, line_len - (dev_end - line));
-            }
-        }
-    }
-    return raw_write_all(mem_fd, line, line_len);
+static bool sanitize_cmdline_in_place(char* content, size_t len) {
+    bool changed = false;
+    changed |= REPLACE_CMDLINE_LITERAL(content, len, "androidboot.verifiedbootstate=orange", "androidboot.verifiedbootstate=green ");
+    changed |= REPLACE_CMDLINE_LITERAL(content, len, "androidboot.verifiedbootstate=yellow", "androidboot.verifiedbootstate=green ");
+    changed |= REPLACE_CMDLINE_LITERAL(content, len, "androidboot.flash.locked=0", "androidboot.flash.locked=1");
+    changed |= REPLACE_CMDLINE_LITERAL(content, len, "androidboot.vbmeta.device_state=unlocked", "androidboot.vbmeta.device_state=locked  ");
+    return changed;
 }
 
 static bool drop_proc_line(const char* line, void* ctx) {
@@ -1000,10 +999,16 @@ int custom_rom_hide_filter_proc(const char* path) {
     char* content = read_file_raw(path, &file_size);
     if (!content) { errno = saved_errno; return -1; }
 
+    if (!sanitize_cmdline_in_place(content, file_size)) {
+        free(content);
+        errno = saved_errno;
+        return -1;
+    }
+
     int mem_fd = create_encoded_memfd(path);
     if (mem_fd < 0) { free(content); errno = saved_errno; return -1; }
 
-    bool ok = filter_cmdline(mem_fd, content, file_size);
+    bool ok = raw_write_all(mem_fd, content, strnlen(content, file_size));
     free(content);
     if (!ok || raw_lseek(mem_fd, 0, SEEK_SET) < 0) {
         custom_rom_hide_unregister_fd(mem_fd);
@@ -1399,33 +1404,16 @@ bool custom_rom_hide_is_app_process() {
     return is_app_process();
 }
 
-static const PartitionDevEntry* find_partition_entry(const char* path) {
-    if (!path) return nullptr;
-    for (const PartitionDevEntry* e = kPartitionDmMap; e->path; ++e) {
-        if (strcmp(path, e->path) == 0) return e;
-    }
-    return nullptr;
-}
-
 static void normalize_statfs_type(struct statfs* sf) {
     if (sf->f_type == static_cast<decltype(sf->f_type)>(OVERLAYFS_SUPER_MAGIC)) {
         sf->f_type = static_cast<decltype(sf->f_type)>(EROFS_SUPER_MAGIC_V1);
     }
 }
 
-void custom_rom_hide_spoof_stat(const char* path, struct stat* sb) {
-    if (!is_app_process() || !path || !sb) return;
-    const PartitionDevEntry* e = find_partition_entry(path);
-    if (e && major(sb->st_dev) != DM_MAJOR) sb->st_dev = makedev(DM_MAJOR, e->dm_minor);
+void custom_rom_hide_spoof_stat(const char*, struct stat*) {
 }
 
-void custom_rom_hide_spoof_statx(const char* path, struct statx* sx) {
-    if (!is_app_process() || !path || !sx) return;
-    const PartitionDevEntry* e = find_partition_entry(path);
-    if (e && sx->stx_dev_major != DM_MAJOR) {
-        sx->stx_dev_major = DM_MAJOR;
-        sx->stx_dev_minor = e->dm_minor;
-    }
+void custom_rom_hide_spoof_statx(const char*, struct statx*) {
 }
 
 void custom_rom_hide_spoof_statfs(const char* path, struct statfs* sf) {
@@ -1450,11 +1438,6 @@ void custom_rom_hide_spoof_fd_stat(int fd, struct stat* sb) {
             if (raw_fstatat(AT_FDCWD, real_path, &real_sb, 0) == 0) *sb = real_sb;
             else if (load_fd_meta(fd, &meta) && meta.sb_ok) *sb = meta.sb;
         }
-    } else if (S_ISDIR(sb->st_mode) && major(sb->st_dev) != DM_MAJOR) {
-        char fd_path[512];
-        if (resolve_fd_path(fd, fd_path, sizeof(fd_path))) {
-            custom_rom_hide_spoof_stat(fd_path, sb);
-        }
     }
     errno = saved_errno;
 }
@@ -1473,12 +1456,6 @@ void custom_rom_hide_spoof_fd_statx(int fd, unsigned mask, struct statx* sx) {
             FdMeta meta;
             if (raw_statx(AT_FDCWD, real_path, 0, mask, &real_sx) == 0) *sx = real_sx;
             else if (load_fd_meta(fd, &meta) && meta.sx_ok) *sx = meta.sx;
-        }
-    } else if ((sx->stx_mode == 0 || S_ISDIR(sx->stx_mode)) &&
-               sx->stx_dev_major != DM_MAJOR) {
-        char fd_path[512];
-        if (resolve_fd_path(fd, fd_path, sizeof(fd_path))) {
-            custom_rom_hide_spoof_statx(fd_path, sx);
         }
     }
     errno = saved_errno;
