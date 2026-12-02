@@ -97,6 +97,8 @@ static const PrefixEntry kRomArtifactPrefixes[] = {
     PE("org.lunaris."),
     PE("org.lineageos."),
     PE("org.libremobileos."),
+    PE("com.libremobileos."),
+    PE("LMOFreeform"),
     PE("com.crdroid."),
     PE("lineage-sdk"),
     PE("lineagesettings"),
@@ -113,6 +115,7 @@ static const PrefixEntry kRomArtifactPrefixes[] = {
 static const PrefixEntry kProcFilterKeywords[] = {
     PE("lineage"), PE("Lineage"), PE("evolution"), PE("Evolution"), PE("crdroid"),
     PE("omnirom"), PE("aospa"), PE("CrDroid"), PE("neoteric"), PE("Neoteric"),
+    PE("libremobileos"), PE("LMOFreeform"),
     { nullptr, 0 }
 };
 
